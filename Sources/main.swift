@@ -5,7 +5,7 @@ import PDFKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-let LENSCRAFT_VERSION = "1.2.1"
+let LENSCRAFT_VERSION = "1.3.0"
 
 let SUPPORTED_IMAGE_EXTS: Set<String> = [
     // Standard & Modern Web
@@ -1391,35 +1391,51 @@ struct LensCraftRootView: View {
     }
 
     private var emptyDropView: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 18) {
             if let icnsURL = Bundle.main.url(forResource: "LensCraft", withExtension: "icns"),
                let img = NSImage(contentsOf: icnsURL) {
                 Image(nsImage: img)
                     .resizable()
-                    .frame(width: 72, height: 72)
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .frame(width: 76, height: 76)
+                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .shadow(color: Color.black.opacity(0.45), radius: 14, x: 0, y: 6)
             }
-            Text("LensCraft")
-                .font(.system(size: 22, weight: .bold))
-                .foregroundColor(.white)
-            Text(loc.t("drop_hint"))
-                .font(.system(size: 14))
-                .foregroundColor(.white.opacity(0.85))
-            Text(loc.t("drop_sub"))
-                .font(.system(size: 12))
-                .foregroundColor(.white.opacity(0.5))
+            VStack(spacing: 6) {
+                Text("LensCraft")
+                    .font(.system(size: 22, weight: .bold))
+                    .foregroundColor(.white)
+                Text(loc.t("drop_hint"))
+                    .font(.system(size: 13.5))
+                    .foregroundColor(.white.opacity(0.82))
+            }
             Button {
                 model.openPanel()
             } label: {
                 Label(loc.t("open_btn"), systemImage: "folder.badge.plus")
                     .font(.system(size: 13, weight: .semibold))
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 7)
             }
             .buttonStyle(.borderedProminent)
             .tint(Color(red: 0.055, green: 0.647, blue: 0.914))
-            .padding(.top, 4)
+
+            Text(loc.t("drop_sub"))
+                .font(.system(size: 11.5))
+                .foregroundColor(.white.opacity(0.48))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(Color.white.opacity(0.05))
+                .clipShape(Capsule())
         }
+        .padding(.horizontal, 48)
+        .padding(.vertical, 40)
+        .background(Color.white.opacity(0.03))
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(style: StrokeStyle(lineWidth: 1.2, dash: [6, 5]))
+                .foregroundColor(Color.white.opacity(0.14))
+        )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
@@ -1472,8 +1488,8 @@ struct LensCraftRootView: View {
             .background(Color.white.opacity(0.06))
             .clipShape(Capsule())
 
-            // Transform & utility cluster
-            HStack(spacing: 4) {
+            // Transform cluster
+            HStack(spacing: 3) {
                 hudBtn("rotate.left", help: loc.t("rotate_l")) { model.rotateLeft() }
                 hudBtn("rotate.right", help: loc.t("rotate_r")) { model.rotateRight() }
                 hudBtn("arrow.left.and.right.righttriangle.left.righttriangle.right", help: loc.t("flip_h")) { model.toggleFlipH() }
@@ -1483,11 +1499,23 @@ struct LensCraftRootView: View {
                     .disabled(model.isViewingPDF)
                     .opacity(model.isViewingPDF ? 0.35 : 1.0)
                 hudBtn("film", help: loc.t("filmstrip"), active: model.showFilmstrip) { model.showFilmstrip.toggle() }
+            }
+            .padding(.horizontal, 5)
+            .padding(.vertical, 3)
+            .background(Color.white.opacity(0.05))
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+            // File & preferences cluster
+            HStack(spacing: 3) {
                 hudBtn("doc.on.doc", help: loc.t("copy")) { model.copyCurrentImage() }
                 hudBtn("folder", help: loc.t("reveal")) { model.revealInFinder() }
                 hudBtn("trash", help: loc.t("trash")) { model.moveCurrentToTrash() }
                 hudBtn("gearshape", help: loc.t("settings"), active: model.showPreferences) { model.showPreferences.toggle() }
             }
+            .padding(.horizontal, 5)
+            .padding(.vertical, 3)
+            .background(Color.white.opacity(0.05))
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
 
             Menu {
                 Picker("Language", selection: $model.language) {
@@ -1540,11 +1568,13 @@ struct LensCraftRootView: View {
     private func navOverlayButton(systemName: String, help: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: 16, weight: .bold))
-                .foregroundColor(.white.opacity(0.88))
-                .frame(width: 36, height: 48)
-                .background(Color.black.opacity(0.45))
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .font(.system(size: 14, weight: .bold))
+                .foregroundColor(.white.opacity(0.9))
+                .frame(width: 38, height: 38)
+                .background(Color(red: 0.08, green: 0.10, blue: 0.14).opacity(0.72))
+                .clipShape(Circle())
+                .overlay(Circle().stroke(Color.white.opacity(0.14), lineWidth: 1))
+                .shadow(color: Color.black.opacity(0.35), radius: 8, x: 0, y: 3)
         }
         .buttonStyle(.plain)
         .help(help)
