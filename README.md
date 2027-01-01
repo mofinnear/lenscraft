@@ -1,7 +1,7 @@
 # LensCraft
 
 [![macOS 13+ Universal](https://img.shields.io/badge/macOS-13.0%2B%20Universal-0EA5E9?logo=apple)](https://github.com/mofinnear/lenscraft/releases)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![License: AEL-1.0](https://img.shields.io/badge/License-AEL--1.0-2ea44f)](LICENSE)
 
 **Lightweight native macOS image, Camera RAW & PDF viewer** built with SwiftUI, AppKit, ImageIO, and PDFKit.
 
@@ -70,4 +70,4 @@ Requires macOS 13.0+ with Xcode Command Line Tools (`swiftc`, `lipo`, `sips`, `i
 - **Bundle ID**: `io.github.mofinnear.lenscraft`
 - **Architecture**: Universal (`arm64` + `x86_64`), `LSMinimumSystemVersion = 13.0`
 - **Release Assets**: `lenscraft-<version>-macos-universal.dmg`, `SHA256SUMS.txt`
-- **License**: MIT
+- **License**: [AEL-1.0](https://github.com/mofinnear/ai-equilibrium-license) (see [LICENSE](LICENSE))
