@@ -5,7 +5,7 @@ import PDFKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-let LENSCRAFT_VERSION = "1.3.0"
+let LENSCRAFT_VERSION = "1.3.1"
 
 let SUPPORTED_IMAGE_EXTS: Set<String> = [
     // Standard & Modern Web
@@ -70,6 +70,7 @@ struct L {
                 "next": "Next (→)",
                 "copied_toast": "Copied image to clipboard",
                 "trashed_toast": "Moved to Trash",
+                "loading_wait_toast": "Loading image, please wait",
                 "settings": "Preferences (⌘,)",
                 "pref_title": "Controls & Zoom Rules",
                 "pref_wheel_mode": "Mouse Wheel Behavior",
@@ -103,6 +104,7 @@ struct L {
                 "next": "下一张 (→)",
                 "copied_toast": "已复制图片到剪贴板",
                 "trashed_toast": "已移入废纸篓",
+                "loading_wait_toast": "正在加载图片，请稍候",
                 "settings": "交互与滚轮设置 (⌘,)",
                 "pref_title": "交互与缩放规则设置",
                 "pref_wheel_mode": "鼠标滚轮行为",
@@ -136,6 +138,7 @@ struct L {
                 "next": "下一張 (→)",
                 "copied_toast": "已複製圖片",
                 "trashed_toast": "已移至垃圾桶",
+                "loading_wait_toast": "正在載入圖片，請稍候",
                 "settings": "互動與滾輪設定 (⌘,)",
                 "pref_title": "互動與縮放規則設定",
                 "pref_wheel_mode": "滑鼠滾輪行為",
@@ -169,6 +172,7 @@ struct L {
                 "next": "次へ (→)",
                 "copied_toast": "クリップボードにコピーしました",
                 "trashed_toast": "ゴミ箱へ移動しました",
+                "loading_wait_toast": "画像を読み込み中です。しばらくお待ちください",
                 "settings": "操作・ズーム設定 (⌘,)",
                 "pref_title": "ホイール＆ズーム設定",
                 "pref_wheel_mode": "マウスホイールの動作",
@@ -202,6 +206,7 @@ struct L {
                 "next": "다음 (→)",
                 "copied_toast": "클립보드에 복사됨",
                 "trashed_toast": "휴지통으로 이동됨",
+                "loading_wait_toast": "이미지를 불러오는 중입니다. 잠시만 기다려 주세요",
                 "settings": "휠 및 확대/축소 설정 (⌘,)",
                 "pref_title": "조작 및 확대/축소 규칙",
                 "pref_wheel_mode": "마우스 휠 동작",
@@ -278,12 +283,36 @@ final class ViewerModel: ObservableObject {
     @Published var showPreferences: Bool = false
     @Published var toastMessage: String?
     @Published var loadErrorMessage: String?
-    @Published var isLoading: Bool = false
+    @Published var displayedURL: URL?
+    @Published var isLoadingCurrent: Bool = false
+
+    private final class GenerationTracker: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Int = 0
+
+        func set(_ newValue: Int) {
+            lock.lock()
+            value = newValue
+            lock.unlock()
+        }
+
+        func isCurrent(_ gen: Int) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return value == gen
+        }
+    }
+
+    nonisolated private static let decodeQueue = DispatchQueue(label: "io.github.mofinnear.lenscraft.decode", qos: .userInitiated)
+    nonisolated private static let maxDecodeLongEdge = 8192
+    nonisolated private static let maxDecodeTotalPixels: Int64 = 64_000_000
+    nonisolated private static let safeDownsampleMaxPixelSize = 6144
+    nonisolated private static let maxPDFCopyLongEdge: CGFloat = 4096.0
 
     private var toastID = UUID()
     private var loadGeneration: Int = 0
     private var folderGeneration: Int = 0
-    private var mainLoadTask: Task<Void, Never>?
+    private let generationTracker = GenerationTracker()
     private var prefetchTask: Task<Void, Never>?
     private var failedThumbURLs: Set<URL> = []
     weak var activePDFView: InteractivePDFView?
@@ -350,7 +379,6 @@ final class ViewerModel: ObservableObject {
 
         folderGeneration += 1
         prefetchTask?.cancel()
-        mainLoadTask?.cancel()
         thumbnails.removeAll()
         failedThumbURLs.removeAll()
 
@@ -379,7 +407,7 @@ final class ViewerModel: ObservableObject {
                 options: [.skipsHiddenFiles]
             )
         } catch {
-            showToast("Cannot read folder: \(error.localizedDescription)")
+            showToast("无法读取文件夹：\(error.localizedDescription)")
             return []
         }
         return items
@@ -394,17 +422,20 @@ final class ViewerModel: ObservableObject {
     var isFileSelected: Bool { currentURL != nil }
     var isViewingPDF: Bool { currentPDF != nil }
     var hasLoadedContent: Bool { currentImage != nil || currentPDF != nil }
+    var canDeleteCurrent: Bool { currentURL != nil && !isLoadingCurrent && displayedURL == currentURL }
+    var canCopyCurrent: Bool { hasLoadedContent && !isLoadingCurrent && displayedURL == currentURL }
 
     func loadCurrentImage(sync: Bool = false) {
-        mainLoadTask?.cancel()
         loadGeneration += 1
         let gen = loadGeneration
+        generationTracker.set(gen)
 
         guard let url = currentURL else {
             currentImage = nil
             currentPDF = nil
+            displayedURL = nil
             loadErrorMessage = nil
-            isLoading = false
+            isLoadingCurrent = false
             pdfPageIndex = 0
             pdfPageCount = 0
             pixelSize = .zero
@@ -415,6 +446,9 @@ final class ViewerModel: ObservableObject {
         let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
         fileSizeBytes = (attrs?[.size] as? Int64) ?? 0
         loadErrorMessage = nil
+        currentImage = nil
+        currentPDF = nil
+        displayedURL = nil
 
         // Reset viewport smoothly for new file
         isFitMode = true
@@ -427,18 +461,21 @@ final class ViewerModel: ObservableObject {
         let isPDFExt = SUPPORTED_PDF_EXTS.contains(ext)
 
         if sync {
+            isLoadingCurrent = false
             applyDecodedResult(url: url, isPDFExt: isPDFExt, result: Self.decodeFile(url: url, isPDFExt: isPDFExt))
             prefetchThumbnailsAround(index: currentIndex)
             return
         }
 
-        isLoading = true
-        mainLoadTask = Task.detached(priority: .userInitiated) {
+        isLoadingCurrent = true
+        let tracker = generationTracker
+        Self.decodeQueue.async { [weak self] in
+            guard tracker.isCurrent(gen) else { return }
             let result = Self.decodeFile(url: url, isPDFExt: isPDFExt)
-            if Task.isCancelled { return }
-            await MainActor.run {
-                guard self.loadGeneration == gen else { return }
-                self.isLoading = false
+            guard tracker.isCurrent(gen) else { return }
+            DispatchQueue.main.async {
+                guard let self = self, self.loadGeneration == gen else { return }
+                self.isLoadingCurrent = false
                 self.applyDecodedResult(url: url, isPDFExt: isPDFExt, result: result)
                 self.prefetchThumbnailsAround(index: self.currentIndex)
             }
@@ -452,6 +489,7 @@ final class ViewerModel: ObservableObject {
     }
 
     private func applyDecodedResult(url: URL, isPDFExt: Bool, result: DecodedFileResult) {
+        displayedURL = url
         switch result {
         case .pdf(let pdf):
             currentImage = nil
@@ -485,51 +523,79 @@ final class ViewerModel: ObservableObject {
     nonisolated private static func decodeFile(url: URL, isPDFExt: Bool) -> DecodedFileResult {
         if isPDFExt {
             guard let pdf = PDFDocument(url: url) else {
-                return .error("Unable to open PDF document")
+                return .error("无法打开 PDF 文档")
             }
             if pdf.isLocked {
-                return .error("PDF is password-protected")
+                return .error("该 PDF 文档已加密，无法预览")
             }
             if pdf.pageCount == 0 {
-                return .error("PDF has no pages")
+                return .error("该 PDF 文档没有任何页面")
             }
             return .pdf(pdf)
         }
-        guard let img = decodeImage(url: url) ?? NSImage(contentsOf: url) else {
-            return .error("Unsupported or corrupted image file")
+        if let decoded = decodeImage(url: url) {
+            return .image(decoded.0, decoded.1)
         }
-        let sz: CGSize
-        if let rep = img.representations.first, rep.pixelsWide > 0 && rep.pixelsHigh > 0 {
-            sz = CGSize(width: rep.pixelsWide, height: rep.pixelsHigh)
-        } else if img.size.width > 0 && img.size.height > 0 {
-            sz = img.size
-        } else {
-            return .error("Empty or unreadable image dimensions")
+        guard let img = NSImage(contentsOf: url), let sz = imagePixelSize(for: img) else {
+            return .error("不支持的图片格式或文件已损坏")
         }
         return .image(img, sz)
     }
 
-    nonisolated private static func decodeImage(url: URL) -> NSImage? {
+    nonisolated private static func imagePixelSize(for img: NSImage) -> CGSize? {
+        if let rep = img.representations.first, rep.pixelsWide > 0 && rep.pixelsHigh > 0 {
+            return CGSize(width: rep.pixelsWide, height: rep.pixelsHigh)
+        }
+        if img.size.width > 0 && img.size.height > 0 {
+            return img.size
+        }
+        return nil
+    }
+
+    nonisolated private static func decodeImage(url: URL) -> (NSImage, CGSize)? {
         let ext = url.pathExtension.lowercased()
         // Let NSImage handle SVG/ICNS/GIF directly (preserves vector/multi-rep)
         if ["svg", "icns", "gif"].contains(ext) {
-            return NSImage(contentsOf: url)
+            guard let img = NSImage(contentsOf: url), let sz = imagePixelSize(for: img) else { return nil }
+            return (img, sz)
         }
-        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            return nil
+        }
+        // Pre-read pixel dimensions and downsample oversized images before decoding full bitmap
+        let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+        let rawW = (props?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+        let rawH = (props?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+        let maxDim = max(rawW, rawH)
+        let totalPixels = Int64(rawW) * Int64(rawH)
+        if maxDim > maxDecodeLongEdge || totalPixels > maxDecodeTotalPixels {
+            let thumbOpts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: safeDownsampleMaxPixelSize,
+                kCGImageSourceShouldCacheImmediately: true,
+            ]
+            if let thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) {
+                let sz = CGSize(width: thumb.width, height: thumb.height)
+                return (NSImage(cgImage: thumb, size: sz), sz)
+            }
+        }
+
+        guard let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
             return nil
         }
         // Apply EXIF Orientation so portrait phone photos & RAW files display upright
-        let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
         let orientation = (props?[kCGImagePropertyOrientation] as? Int32) ?? 1
         if orientation != 1 {
             let ci = CIImage(cgImage: cg).oriented(forExifOrientation: orientation)
             let ciCtx = CIContext(options: nil)
             if let upright = ciCtx.createCGImage(ci, from: ci.extent) {
-                return NSImage(cgImage: upright, size: NSSize(width: upright.width, height: upright.height))
+                let sz = CGSize(width: upright.width, height: upright.height)
+                return (NSImage(cgImage: upright, size: sz), sz)
             }
         }
-        return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        let sz = CGSize(width: cg.width, height: cg.height)
+        return (NSImage(cgImage: cg, size: sz), sz)
     }
 
     func prefetchThumbnailsAround(index: Int) {
@@ -642,7 +708,21 @@ final class ViewerModel: ObservableObject {
         flippedH.toggle()
     }
 
+    static func cappedPDFCopySize(for bounds: CGRect, maxEdge: CGFloat = maxPDFCopyLongEdge) -> NSSize {
+        let rawW = max(1.0, bounds.width * 2.0)
+        let rawH = max(1.0, bounds.height * 2.0)
+        let longEdge = max(rawW, rawH)
+        let scale = longEdge > maxEdge ? (maxEdge / longEdge) : 1.0
+        return NSSize(width: round(rawW * scale), height: round(rawH * scale))
+    }
+
     func copyCurrentImage() {
+        guard canCopyCurrent else {
+            if isLoadingCurrent || displayedURL != currentURL {
+                showToast(loc.t("loading_wait_toast"))
+            }
+            return
+        }
         if isViewingPDF {
             if let pdfView = activePDFView, let sel = pdfView.currentSelection, let text = sel.string, !text.isEmpty {
                 let pb = NSPasteboard.general
@@ -653,7 +733,7 @@ final class ViewerModel: ObservableObject {
             }
             if let page = activePDFView?.currentPage ?? currentPDF?.page(at: pdfPageIndex) {
                 let b = page.bounds(for: .mediaBox)
-                let thumb = page.thumbnail(of: NSSize(width: b.width * 2, height: b.height * 2), for: .mediaBox)
+                let thumb = page.thumbnail(of: Self.cappedPDFCopySize(for: b), for: .mediaBox)
                 let pb = NSPasteboard.general
                 pb.clearContents()
                 pb.writeObjects([thumb])
@@ -675,6 +755,10 @@ final class ViewerModel: ObservableObject {
 
     func moveCurrentToTrash() {
         guard let url = currentURL else { return }
+        guard !isLoadingCurrent, displayedURL == url else {
+            showToast(loc.t("loading_wait_toast"))
+            return
+        }
         do {
             try FileManager.default.trashItem(at: url, resultingItemURL: nil)
             thumbnails.removeValue(forKey: url)
@@ -686,7 +770,7 @@ final class ViewerModel: ObservableObject {
             loadCurrentImage()
             showToast(loc.t("trashed_toast"))
         } catch {
-            showToast("Trash failed: \(error.localizedDescription)")
+            showToast("移入废纸篓失败：\(error.localizedDescription)")
         }
     }
 
@@ -827,27 +911,27 @@ final class InteractiveImageNSView: NSView {
         ctx.restoreGState()
     }
 
+    private static let checkerboardColor: NSColor = {
+        let tile: CGFloat = 14
+        let size = NSSize(width: tile * 2, height: tile * 2)
+        let img = NSImage(size: size, flipped: false) { _ in
+            NSColor(white: 0.22, alpha: 1).setFill()
+            NSRect(origin: .zero, size: size).fill()
+            NSColor(white: 0.30, alpha: 1).setFill()
+            NSRect(x: 0, y: 0, width: tile, height: tile).fill()
+            NSRect(x: tile, y: tile, width: tile, height: tile).fill()
+            return true
+        }
+        return NSColor(patternImage: img)
+    }()
+
     private func drawCheckerboard(in rect: CGRect, ctx: CGContext) {
         ctx.saveGState()
         ctx.clip(to: rect)
-        let tile: CGFloat = 14
-        let c1 = NSColor(white: 0.22, alpha: 1).cgColor
-        let c2 = NSColor(white: 0.30, alpha: 1).cgColor
-        ctx.setFillColor(c1)
-        ctx.fill(rect)
-        ctx.setFillColor(c2)
-        let startX = floor(rect.minX / tile) * tile
-        let startY = floor(rect.minY / tile) * tile
-        var y = startY
-        var row = 0
-        while y < rect.maxY {
-            var x = startX + (row % 2 == 0 ? 0 : tile)
-            while x < rect.maxX {
-                ctx.fill(CGRect(x: x, y: y, width: tile, height: tile))
-                x += tile * 2
-            }
-            y += tile
-            row += 1
+        let visible = ctx.boundingBoxOfClipPath
+        if !visible.isNull && !visible.isEmpty {
+            Self.checkerboardColor.setFill()
+            NSRect(x: visible.origin.x, y: visible.origin.y, width: visible.size.width, height: visible.size.height).fill()
         }
         ctx.restoreGState()
     }
@@ -1222,14 +1306,14 @@ struct LensCraftRootView: View {
                 VStack(spacing: 0) {
                     topHUD
                     ZStack {
-                        if model.isViewingPDF {
-                            PDFCanvasView(model: model)
-                        } else if model.currentImage != nil {
-                            ImageCanvasView(model: model)
-                        } else if model.isLoading {
+                        if model.isLoadingCurrent {
                             ProgressView()
                                 .controlSize(.large)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else if model.isViewingPDF {
+                            PDFCanvasView(model: model)
+                        } else if model.currentImage != nil {
+                            ImageCanvasView(model: model)
                         } else {
                             errorPlaceholderView
                         }
@@ -1373,7 +1457,7 @@ struct LensCraftRootView: View {
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(.white)
             }
-            Text(model.loadErrorMessage ?? "Cannot preview this file")
+            Text(model.loadErrorMessage ?? "无法预览此文件")
                 .font(.system(size: 12.5))
                 .foregroundColor(.white.opacity(0.65))
             HStack(spacing: 10) {
@@ -1508,8 +1592,12 @@ struct LensCraftRootView: View {
             // File & preferences cluster
             HStack(spacing: 3) {
                 hudBtn("doc.on.doc", help: loc.t("copy")) { model.copyCurrentImage() }
+                    .disabled(!model.canCopyCurrent)
+                    .opacity(model.canCopyCurrent ? 1.0 : 0.35)
                 hudBtn("folder", help: loc.t("reveal")) { model.revealInFinder() }
                 hudBtn("trash", help: loc.t("trash")) { model.moveCurrentToTrash() }
+                    .disabled(!model.canDeleteCurrent)
+                    .opacity(model.canDeleteCurrent ? 1.0 : 0.35)
                 hudBtn("gearshape", help: loc.t("settings"), active: model.showPreferences) { model.showPreferences.toggle() }
             }
             .padding(.horizontal, 5)
@@ -1712,10 +1800,10 @@ struct LensCraftApp: App {
             CommandGroup(replacing: .pasteboard) {
                 Button("Copy Image") { model.copyCurrentImage() }
                     .keyboardShortcut("c", modifiers: .command)
-                    .disabled(model.showPreferences || !model.hasLoadedContent)
+                    .disabled(model.showPreferences || !model.canCopyCurrent)
                 Button("Move to Trash") { model.moveCurrentToTrash() }
                     .keyboardShortcut(.delete, modifiers: .command)
-                    .disabled(model.showPreferences || !model.isFileSelected)
+                    .disabled(model.showPreferences || !model.canDeleteCurrent)
             }
             CommandMenu("View") {
                 Button("Fit to Window") { model.fitToWindow() }
@@ -1745,6 +1833,13 @@ struct LensCraftApp: App {
     }
 }
 
+func requireCheck(_ cond: Bool, _ msg: String) {
+    if !cond {
+        fputs("SELF-TEST FAIL: \(msg)\n", stderr)
+        exit(1)
+    }
+}
+
 @main
 enum LensCraftEntry {
     static func main() {
@@ -1758,7 +1853,7 @@ enum LensCraftEntry {
             try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: tmp) }
 
-            // Create 2 sample PNGs + 1 sample PDF + 1 corrupted 0-byte PNG + 1 decoy directory named fake.png
+            // Create 2 sample PNGs + 1 sample PDF + 1 corrupted 0-byte PNG + 1 decoy directory named fake.png + 1 oversized PNG
             for name in ["01_a.png", "02_b.png"] {
                 let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 320, pixelsHigh: 200, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
                 let png = rep.representation(using: .png, properties: [:])!
@@ -1771,25 +1866,56 @@ enum LensCraftEntry {
             try! Data().write(to: tmp.appendingPathComponent("04_broken.png"))
             try! FileManager.default.createDirectory(at: tmp.appendingPathComponent("05_fake_dir.png"), withIntermediateDirectories: true)
 
+            let largeRep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 9000, pixelsHigh: 64, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+            let largePNG = largeRep.representation(using: .png, properties: [:])!
+            try! largePNG.write(to: tmp.appendingPathComponent("06_large.png"))
+
             MainActor.assumeIsolated {
                 let vm = ViewerModel()
                 vm.open(url: tmp.appendingPathComponent("01_a.png"), sync: true)
-                assert(vm.folderImages.count == 4, "Should ignore decoy directory")
-                assert(vm.pixelSize == CGSize(width: 320, height: 200))
-                assert(!vm.isViewingPDF)
-                vm.nextImage(sync: true)
-                assert(vm.currentURL?.lastPathComponent == "02_b.png")
+                requireCheck(vm.folderImages.count == 5, "Should ignore decoy directory and list 5 files")
+                requireCheck(vm.pixelSize == CGSize(width: 320, height: 200), "Unexpected initial PNG pixel size")
+                requireCheck(!vm.isViewingPDF, "01_a.png should not be treated as PDF")
+                requireCheck(vm.displayedURL == vm.currentURL && !vm.isLoadingCurrent, "displayedURL must match currentURL after sync load")
+                requireCheck(vm.canDeleteCurrent && vm.canCopyCurrent, "Delete and copy must be enabled after load completes")
+
+                // Verify loading guard blocks deletion & copy while async switch is in flight
+                vm.nextImage(sync: false)
+                requireCheck(vm.currentURL?.lastPathComponent == "02_b.png", "Index should advance to 02_b.png")
+                requireCheck(vm.isLoadingCurrent, "Async switch must mark isLoadingCurrent = true")
+                requireCheck(vm.displayedURL != vm.currentURL, "displayedURL must remain stale/nil while loading")
+                requireCheck(!vm.canDeleteCurrent && !vm.canCopyCurrent, "Delete and copy must be disabled while loading")
+                vm.moveCurrentToTrash()
+                requireCheck(FileManager.default.fileExists(atPath: tmp.appendingPathComponent("02_b.png").path), "Must refuse to trash file while loading")
+                requireCheck(vm.folderImages.count == 5, "Folder list must stay intact when trash is rejected during loading")
+                requireCheck(vm.toastMessage != nil, "Rejected trash during loading must surface toast feedback")
+
+                // Complete load for 02_b.png synchronously and continue state checks
+                vm.loadCurrentImage(sync: true)
+                requireCheck(vm.currentURL?.lastPathComponent == "02_b.png", "Current file should be 02_b.png")
+                requireCheck(vm.displayedURL == vm.currentURL && !vm.isLoadingCurrent, "displayedURL must update after decode")
                 vm.zoomBy(factor: 2.0)
-                assert(!vm.isFitMode && vm.zoom > 1.5)
+                requireCheck(!vm.isFitMode && vm.zoom > 1.5, "Zoom should exit fit mode and increase scale")
                 vm.rotateRight()
-                assert(vm.rotationDegrees == 90)
+                requireCheck(vm.rotationDegrees == 90, "Rotation should advance by 90 degrees")
+
                 vm.nextImage(sync: true)
-                assert(vm.currentURL?.lastPathComponent == "03_doc.pdf")
-                assert(vm.isViewingPDF && vm.pdfPageCount == 1)
+                requireCheck(vm.currentURL?.lastPathComponent == "03_doc.pdf", "Should switch to 03_doc.pdf")
+                requireCheck(vm.isViewingPDF && vm.pdfPageCount == 1, "Should detect 1-page PDF")
+                let capped = ViewerModel.cappedPDFCopySize(for: CGRect(x: 0, y: 0, width: 5000, height: 3000))
+                requireCheck(max(capped.width, capped.height) <= 4096, "PDF copy render size must be capped at 4096px")
+
                 vm.nextImage(sync: true)
-                assert(vm.currentURL?.lastPathComponent == "04_broken.png")
-                assert(vm.isFileSelected && vm.loadErrorMessage != nil, "Corrupted file must show error placeholder without kicking back to welcome")
-                print("SELF-TEST PASS: files=\(vm.folderImages.count), pngSize=320x200, pdfPages=\(vm.pdfPageCount), brokenHandled=true, supportedExts=\(SUPPORTED_ALL_EXTS.count)")
+                requireCheck(vm.currentURL?.lastPathComponent == "04_broken.png", "Should switch to 04_broken.png")
+                requireCheck(vm.isFileSelected && vm.loadErrorMessage != nil, "Corrupted file must show error placeholder without kicking back to welcome")
+                requireCheck(vm.displayedURL == vm.currentURL && !vm.isLoadingCurrent, "Failed decode should finish loading and allow delete")
+                requireCheck(vm.canDeleteCurrent && !vm.canCopyCurrent, "Broken file can be trashed after load finishes, but cannot be copied")
+
+                vm.nextImage(sync: true)
+                requireCheck(vm.currentURL?.lastPathComponent == "06_large.png", "Should switch to 06_large.png")
+                requireCheck(vm.pixelSize.width <= 6144 && vm.pixelSize.width > 0, "Oversized image (>8192px) must be downsampled to <= 6144px")
+
+                print("SELF-TEST PASS: files=\(vm.folderImages.count), pngSize=320x200, pdfPages=\(vm.pdfPageCount), brokenHandled=true, loadingDeleteGuarded=true, largeDownsampled=\(Int(vm.pixelSize.width))x\(Int(vm.pixelSize.height)), supportedExts=\(SUPPORTED_ALL_EXTS.count)")
             }
             return
         }

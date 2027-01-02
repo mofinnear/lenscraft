@@ -67,6 +67,7 @@ Requires macOS 13.0+ with Xcode Command Line Tools (`swiftc`, `lipo`, `sips`, `i
 
 ## ArtCraft Launcher Community Metadata
 
+- **Version**: 1.3.1
 - **Bundle ID**: `io.github.mofinnear.lenscraft`
 - **Architecture**: Universal (`arm64` + `x86_64`), `LSMinimumSystemVersion = 13.0`
 - **Release Assets**: `lenscraft-<version>-macos-universal.dmg`, `SHA256SUMS.txt`
