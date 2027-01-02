@@ -579,6 +579,8 @@ final class ViewerModel: ObservableObject {
                 let sz = CGSize(width: thumb.width, height: thumb.height)
                 return (NSImage(cgImage: thumb, size: sz), sz)
             }
+            // Never fall back to full-size decode for oversized images (prevents OOM).
+            return nil
         }
 
         guard let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
